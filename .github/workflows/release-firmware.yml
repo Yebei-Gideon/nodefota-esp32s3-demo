@@ -1,0 +1,111 @@
+name: Build & Release ESP32-S3 Firmware
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Firmware version (SemVer, e.g. 1.2.0)"
+        required: true
+        default: "1.0.0"
+        type: string
+      hardware_model:
+        description: "Hardware model tag"
+        required: true
+        default: "ESP32-S3"
+        type: string
+      channel:
+        description: "Release channel"
+        required: true
+        default: "stable"
+        type: choice
+        options:
+          - stable
+          - beta
+          - canary
+      environment:
+        description: "Target environment"
+        required: true
+        default: "production"
+        type: choice
+        options:
+          - production
+          - staging
+          - development
+      prerelease:
+        description: "Mark GitHub Release as pre-release"
+        required: false
+        default: false
+        type: boolean
+      release_notes:
+        description: "Optional changelog / release notes"
+        required: false
+        default: "Demo ESP32-S3 firmware build for NodeFOTA integration testing."
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    env:
+      PIO_ENV: esp32-s3-devkitc-1
+      TAG_NAME: v${{ inputs.version }}
+      ASSET_NAME: ${{ inputs.hardware_model }}-${{ inputs.version }}.bin
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Cache PlatformIO
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.platformio
+            ~/.cache/pip
+          key: ${{ runner.os }}-pio-${{ hashFiles('platformio.ini') }}
+          restore-keys: |
+            ${{ runner.os }}-pio-
+
+      - name: Install PlatformIO
+        run: pip install --upgrade platformio
+
+      - name: Build firmware with custom metadata
+        env:
+          PLATFORMIO_BUILD_FLAGS: >-
+            -D FW_VERSION=\"${{ inputs.version }}\"
+            -D FW_MODEL=\"${{ inputs.hardware_model }}\"
+            -D FW_CHANNEL=\"${{ inputs.channel }}\"
+            -D FW_ENV=\"${{ inputs.environment }}\"
+        run: |
+          pio run -e "$PIO_ENV"
+
+      - name: Package firmware binary & checksum
+        run: |
+          mkdir -p dist
+          cp ".pio/build/${PIO_ENV}/firmware.bin" "dist/${ASSET_NAME}"
+          sha256sum "dist/${ASSET_NAME}" > "dist/${ASSET_NAME}.sha256"
+          ls -lh dist/
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TAG_NAME }}
+          name: "${{ inputs.hardware_model }} v${{ inputs.version }} (${{ inputs.channel }})"
+          body: |
+            ${{ inputs.release_notes }}
+
+            - **Model:** `${{ inputs.hardware_model }}`
+            - **Version:** `${{ inputs.version }}`
+            - **Channel:** `${{ inputs.channel }}`
+            - **Environment:** `${{ inputs.environment }}`
+          prerelease: ${{ inputs.prerelease }}
+          make_latest: ${{ inputs.prerelease == false && 'true' || 'false' }}
+          files: |
+            dist/${{ env.ASSET_NAME }}
+            dist/${{ env.ASSET_NAME }}.sha256
