@@ -2,8 +2,53 @@ name: FOTA release
 
 on:
   push:
-    tags:
-      - "v*"
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Firmware version (required for manual runs from a branch)
+        required: false
+        type: string
+        default: ""
+      hardware_model:
+        description: Override the FOTA_HARDWARE_MODEL repository variable
+        required: false
+        type: string
+      pio_env:
+        description: Optional PlatformIO environment to build
+        required: false
+        type: string
+      channel:
+        description: Use the repository variable or override it for this run
+        required: false
+        type: choice
+        default: repository-default
+        options: [repository-default, stable, beta, canary]
+      environment:
+        description: Use the repository variable or override it for this run
+        required: false
+        type: choice
+        default: repository-default
+        options: [repository-default, production, staging, development]
+      changelog:
+        description: Optional firmware and GitHub release notes
+        required: false
+        type: string
+      auto_approve:
+        description: Approve the firmware after it has been signed
+        required: false
+        type: boolean
+        default: true
+      create_github_release:
+        description: Publish a GitHub Release with the firmware binary
+        required: false
+        type: boolean
+        default: true
+      prerelease:
+        description: Mark the GitHub Release as a pre-release
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -17,40 +62,190 @@ jobs:
       FOTA_HARDWARE_MODEL: ${{ vars.FOTA_HARDWARE_MODEL }}
       FOTA_CHANNEL: ${{ vars.FOTA_CHANNEL }}
       FOTA_ENVIRONMENT: ${{ vars.FOTA_ENVIRONMENT }}
+      VERSION_INPUT: ${{ inputs.version }}
+      HARDWARE_MODEL_INPUT: ${{ inputs.hardware_model }}
+      PIO_ENV_INPUT: ${{ inputs.pio_env }}
+      CHANNEL_INPUT: ${{ inputs.channel }}
+      ENVIRONMENT_INPUT: ${{ inputs.environment }}
+      CHANGELOG_INPUT: ${{ inputs.changelog }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.x"
-      - name: Build PlatformIO firmware
-        run: |
-          python -m pip install --upgrade platformio
-          pio run
-      - name: Verify configuration and find firmware
-        id: firmware
+      - name: Validate configuration and API reachability
+        id: configuration
         shell: bash
         run: |
           set -euo pipefail
           : "${FOTA_API_URL:?Set the FOTA_API_URL repository variable}"
           : "${FOTA_API_KEY:?Set the FOTA_API_KEY repository secret}"
-          : "${FOTA_HARDWARE_MODEL:?Set the FOTA_HARDWARE_MODEL repository variable}"
-          FILE="$(find .pio/build -type f -name '*.bin' ! -name 'bootloader.bin' ! -name 'partitions.bin' | head -n 1)"
+
+          python - <<'PY'
+          import ipaddress
+          import os
+          import socket
+          import sys
+          from urllib.parse import urlparse
+
+          parsed = urlparse(os.environ["FOTA_API_URL"])
+          if parsed.scheme not in ("http", "https") or not parsed.hostname:
+              print("::error::FOTA_API_URL must be an absolute HTTP or HTTPS URL.", file=sys.stderr)
+              sys.exit(1)
+
+          hardware_model = (
+              os.environ.get("HARDWARE_MODEL_INPUT")
+              or os.environ.get("FOTA_HARDWARE_MODEL", "")
+          )
+          if not hardware_model:
+              print(
+                  "::error::Set FOTA_HARDWARE_MODEL or provide the hardware_model input.",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          if any(ord(character) < 32 or character == '"' or ord(character) == 92 for character in hardware_model):
+              print(
+                  "::error::The effective hardware model must not contain quotes, backslashes, or control characters.",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          hostname = parsed.hostname.rstrip(".").lower()
+          loopback = hostname == "localhost" or hostname.endswith(".localhost")
+          try:
+              loopback = loopback or ipaddress.ip_address(hostname).is_loopback
+          except ValueError:
+              pass
+
+          if hostname.endswith(".nip.io"):
+              encoded_address = hostname[:-len(".nip.io")].replace("-", ".")
+              try:
+                  loopback = loopback or ipaddress.ip_address(encoded_address).is_loopback
+              except ValueError:
+                  try:
+                      loopback = loopback or any(
+                          ipaddress.ip_address(result[4][0]).is_loopback
+                          for result in socket.getaddrinfo(hostname, None)
+                      )
+                  except OSError:
+                      pass
+
+          if loopback:
+              print(
+                  "::error::FOTA_API_URL points to a loopback address. "
+                  "GitHub-hosted runners cannot reach local loopback addresses. "
+                  "Use an HTTPS tunnel such as ngrok or Cloudflare Tunnel, or a deployed API URL.",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          PY
+
+          if ! curl --head --location --silent --show-error --max-time 10 --output /dev/null "$FOTA_API_URL"; then
+            echo "::error::FOTA_API_URL is unreachable from this GitHub-hosted runner. Verify the URL and API availability before building."
+            exit 1
+          fi
+
+          HARDWARE_MODEL="${HARDWARE_MODEL_INPUT:-${FOTA_HARDWARE_MODEL:-}}"
+          : "${HARDWARE_MODEL:?Set FOTA_HARDWARE_MODEL or provide the hardware_model input}"
+
+          if [[ -n "$VERSION_INPUT" ]]; then
+            VERSION="${VERSION_INPUT#v}"
+          elif [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            echo "::error::Provide the version input when manually running this workflow from a branch."
+            exit 1
+          fi
+          if [[ ! "$VERSION" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]]; then
+            echo "::error::The firmware version is empty or contains unsupported characters."
+            exit 1
+          fi
+
+          if [[ -n "$CHANNEL_INPUT" && "$CHANNEL_INPUT" != repository-default ]]; then
+            CHANNEL="$CHANNEL_INPUT"
+          else
+            CHANNEL="${FOTA_CHANNEL:-stable}"
+          fi
+          case "$CHANNEL" in
+            stable|beta|canary) ;;
+            *) echo "::error::FOTA_CHANNEL must be stable, beta, or canary."; exit 1 ;;
+          esac
+
+          if [[ -n "$ENVIRONMENT_INPUT" && "$ENVIRONMENT_INPUT" != repository-default ]]; then
+            FIRMWARE_ENVIRONMENT="$ENVIRONMENT_INPUT"
+          else
+            FIRMWARE_ENVIRONMENT="${FOTA_ENVIRONMENT:-production}"
+          fi
+          case "$FIRMWARE_ENVIRONMENT" in
+            production|staging|development) ;;
+            *) echo "::error::FOTA_ENVIRONMENT must be production, staging, or development."; exit 1 ;;
+          esac
+
+          if [[ -n "$PIO_ENV_INPUT" && ! "$PIO_ENV_INPUT" =~ ^[A-Za-z0-9_.-]+$ ]]; then
+            echo "::error::The pio_env input may contain only letters, numbers, dots, underscores, and hyphens."
+            exit 1
+          fi
+
+          {
+            printf 'version=%s\n' "$VERSION"
+            printf 'hardware_model=%s\n' "$HARDWARE_MODEL"
+            printf 'channel=%s\n' "$CHANNEL"
+            printf 'environment=%s\n' "$FIRMWARE_ENVIRONMENT"
+          } >> "$GITHUB_OUTPUT"
+      - name: Cache PlatformIO and pip packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.platformio
+            ~/.cache/pip
+          key: ${{ runner.os }}-platformio-${{ hashFiles('platformio.ini') }}
+          restore-keys: |
+            ${{ runner.os }}-platformio-
+      - name: Build PlatformIO firmware
+        env:
+          PLATFORMIO_BUILD_FLAGS: >-
+            -DFW_VERSION=\"${{ steps.configuration.outputs.version }}\"
+            -DFW_MODEL=\"${{ steps.configuration.outputs.hardware_model }}\"
+            -DFW_CHANNEL=\"${{ steps.configuration.outputs.channel }}\"
+            -DFW_ENV=\"${{ steps.configuration.outputs.environment }}\"
+        run: |
+          python -m pip install --upgrade platformio
+          if [[ -n "$PIO_ENV_INPUT" ]]; then
+            pio run -e "$PIO_ENV_INPUT"
+          else
+            pio run
+          fi
+      - name: Find firmware artifact
+        id: firmware
+        shell: bash
+        run: |
+          set -euo pipefail
+          FILE=""
+          if [[ -n "$PIO_ENV_INPUT" ]]; then
+            FILE="$(find ".pio/build/$PIO_ENV_INPUT" -type f -name '*.bin' ! -name 'bootloader.bin' ! -name 'partitions.bin' -print -quit 2>/dev/null || true)"
+          fi
+          if [[ -z "$FILE" ]]; then
+            FILE="$(find .pio/build -type f -name '*.bin' ! -name 'bootloader.bin' ! -name 'partitions.bin' -print -quit 2>/dev/null || true)"
+          fi
           test -n "$FILE" || { echo "No application .bin found under .pio/build" >&2; exit 1; }
           echo "file=$FILE" >> "$GITHUB_OUTPUT"
           echo "sha256=$(sha256sum "$FILE" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
-          echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
       - name: Register firmware
         id: register
         env:
-          VERSION: ${{ steps.firmware.outputs.version }}
+          VERSION: ${{ steps.configuration.outputs.version }}
+          HARDWARE_MODEL: ${{ steps.configuration.outputs.hardware_model }}
+          CHANNEL: ${{ steps.configuration.outputs.channel }}
+          FIRMWARE_ENVIRONMENT: ${{ steps.configuration.outputs.environment }}
         run: |
           set -euo pipefail
           BASE="${FOTA_API_URL%/}/api/v1"
+          CHANGELOG="${CHANGELOG_INPUT:-GitHub Actions release}"
           RESPONSE="$(curl --fail-with-body --silent --show-error \
             -H "Authorization: Bearer $FOTA_API_KEY" -H "Content-Type: application/json" \
-            --data "$(jq -n --arg version "$VERSION" --arg model "$FOTA_HARDWARE_MODEL" \
-              --arg channel "${FOTA_CHANNEL:-stable}" --arg environment "${FOTA_ENVIRONMENT:-production}" \
-              '{version:$version,hardware_model:$model,channel:$channel,environment:$environment,changelog:"GitHub Actions release"}')" \
+            --data "$(jq -n --arg version "$VERSION" --arg model "$HARDWARE_MODEL" \
+              --arg channel "$CHANNEL" --arg environment "$FIRMWARE_ENVIRONMENT" --arg changelog "$CHANGELOG" \
+              '{version:$version,hardware_model:$model,channel:$channel,environment:$environment,changelog:$changelog}')" \
             "$BASE/firmware")"
           echo "id=$(jq -er '.id' <<< "$RESPONSE")" >> "$GITHUB_OUTPUT"
       - name: Upload, verify and sign with platform ECDSA_P256
@@ -74,11 +269,23 @@ jobs:
             "$BASE/firmware/$FIRMWARE_ID/verify-upload" >/dev/null
           curl --fail-with-body --silent --show-error -X POST \
             -H "Authorization: Bearer $FOTA_API_KEY" "$BASE/firmware/$FIRMWARE_ID/sign" >/dev/null
+      - name: Approve firmware
+        if: ${{ github.event_name == 'push' || inputs.auto_approve }}
+        env:
+          FIRMWARE_ID: ${{ steps.register.outputs.id }}
+        run: |
+          set -euo pipefail
+          BASE="${FOTA_API_URL%/}/api/v1"
           curl --fail-with-body --silent --show-error -X PATCH \
             -H "Authorization: Bearer $FOTA_API_KEY" -H "Content-Type: application/json" \
             --data '{"status":"APPROVED"}' "$BASE/firmware/$FIRMWARE_ID" >/dev/null
       - name: Publish GitHub release
+        if: ${{ github.event_name == 'push' || inputs.create_github_release }}
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: v${{ steps.configuration.outputs.version }}
+          target_commitish: ${{ github.sha }}
           files: ${{ steps.firmware.outputs.file }}
-          generate_release_notes: true
+          body: ${{ inputs.changelog }}
+          generate_release_notes: ${{ inputs.changelog == '' }}
+          prerelease: ${{ inputs.prerelease || false }}
