@@ -1,5 +1,7 @@
 name: FOTA release
 
+# The primary release path uses @nodefota/cli; curl + jq is the fallback.
+
 on:
   push:
     tags: ["v*"]
@@ -181,12 +183,18 @@ jobs:
             *) echo "::error::FOTA_ENVIRONMENT must be production, staging, or development."; exit 1 ;;
           esac
 
+          API_URL="${FOTA_API_URL%/}"
+          if [[ "$API_URL" != */api/v1 ]]; then
+            API_URL="$API_URL/api/v1"
+          fi
+
           if [[ -n "$PIO_ENV_INPUT" && ! "$PIO_ENV_INPUT" =~ ^[A-Za-z0-9_.-]+$ ]]; then
             echo "::error::The pio_env input may contain only letters, numbers, dots, underscores, and hyphens."
             exit 1
           fi
 
           {
+            printf 'api_url=%s\n' "$API_URL"
             printf 'version=%s\n' "$VERSION"
             printf 'hardware_model=%s\n' "$HARDWARE_MODEL"
             printf 'channel=%s\n' "$CHANNEL"
@@ -204,6 +212,7 @@ jobs:
       - name: Build PlatformIO firmware
         env:
           PLATFORMIO_BUILD_FLAGS: >-
+            -U FW_VERSION -U FW_MODEL
             -DFW_VERSION=\"${{ steps.configuration.outputs.version }}\"
             -DFW_MODEL=\"${{ steps.configuration.outputs.hardware_model }}\"
             -DFW_CHANNEL=\"${{ steps.configuration.outputs.channel }}\"
@@ -230,55 +239,134 @@ jobs:
           test -n "$FILE" || { echo "No application .bin found under .pio/build" >&2; exit 1; }
           echo "file=$FILE" >> "$GITHUB_OUTPUT"
           echo "sha256=$(sha256sum "$FILE" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
-      - name: Register firmware
-        id: register
+      - name: Set up Node.js for Nodefota CLI
+        uses: actions/setup-node@v4
+        continue-on-error: true
+        with:
+          node-version: "22"
+      - name: Release firmware with Nodefota CLI
+        id: cli_release
         env:
+          FOTA_API_URL: ${{ steps.configuration.outputs.api_url }}
+          FOTA_API_KEY: ${{ secrets.FOTA_API_KEY }}
+          NODEFOTA_CLI_VERSION: "1.0.0"
           VERSION: ${{ steps.configuration.outputs.version }}
           HARDWARE_MODEL: ${{ steps.configuration.outputs.hardware_model }}
           CHANNEL: ${{ steps.configuration.outputs.channel }}
           FIRMWARE_ENVIRONMENT: ${{ steps.configuration.outputs.environment }}
+          CHANGELOG: ${{ inputs.changelog }}
+          FILE: ${{ steps.firmware.outputs.file }}
+          AUTO_APPROVE: ${{ github.event_name == 'push' || inputs.auto_approve }}
         run: |
-          set -euo pipefail
-          BASE="${FOTA_API_URL%/}/api/v1"
-          CHANGELOG="${CHANGELOG_INPUT:-GitHub Actions release}"
-          RESPONSE="$(curl --fail-with-body --silent --show-error \
-            -H "Authorization: Bearer $FOTA_API_KEY" -H "Content-Type: application/json" \
-            --data "$(jq -n --arg version "$VERSION" --arg model "$HARDWARE_MODEL" \
-              --arg channel "$CHANNEL" --arg environment "$FIRMWARE_ENVIRONMENT" --arg changelog "$CHANGELOG" \
-              '{version:$version,hardware_model:$model,channel:$channel,environment:$environment,changelog:$changelog}')" \
-            "$BASE/firmware")"
-          echo "id=$(jq -er '.id' <<< "$RESPONSE")" >> "$GITHUB_OUTPUT"
-      - name: Upload, verify and sign with platform ECDSA_P256
+          set -uo pipefail
+          fail_cli() {
+            echo "::warning::Nodefota CLI failed ($1); falling back to curl + jq."
+            printf 'ok=false\n' >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+
+          if ! npm install --global "@nodefota/cli@$NODEFOTA_CLI_VERSION"; then
+            fail_cli "npm install or registry access failed"
+          fi
+          if ! CLI_OUTPUT="$(nodefota release create --version "$VERSION" --model "$HARDWARE_MODEL" \
+            --file "$FILE" --channel "$CHANNEL" --environment "$FIRMWARE_ENVIRONMENT" \
+            --notes "${CHANGELOG:-GitHub Actions release}" --json)"; then
+            fail_cli "release create/upload failed"
+          fi
+          if ! FIRMWARE_ID="$(jq -er '.id' <<< "$CLI_OUTPUT")"; then
+            fail_cli "release output did not contain a firmware id"
+          fi
+          printf 'firmware_id=%s\n' "$FIRMWARE_ID" >> "$GITHUB_OUTPUT"
+          if ! nodefota firmware sign --id "$FIRMWARE_ID" --json; then
+            fail_cli "firmware signing failed"
+          fi
+          if [[ "$AUTO_APPROVE" == "true" ]] && ! nodefota firmware promote --id "$FIRMWARE_ID" --json; then
+            fail_cli "firmware approval failed"
+          fi
+          echo "Nodefota CLI released firmware $FIRMWARE_ID."
+          printf 'ok=true\n' >> "$GITHUB_OUTPUT"
+      - name: Release firmware with curl + jq fallback
+        if: ${{ !cancelled() && steps.configuration.outcome == 'success' && steps.firmware.outcome == 'success' && steps.cli_release.outputs.ok != 'true' }}
         env:
-          FIRMWARE_ID: ${{ steps.register.outputs.id }}
+          FOTA_API_URL: ${{ steps.configuration.outputs.api_url }}
+          FOTA_API_KEY: ${{ secrets.FOTA_API_KEY }}
+          VERSION: ${{ steps.configuration.outputs.version }}
+          HARDWARE_MODEL: ${{ steps.configuration.outputs.hardware_model }}
+          CHANNEL: ${{ steps.configuration.outputs.channel }}
+          FIRMWARE_ENVIRONMENT: ${{ steps.configuration.outputs.environment }}
+          CHANGELOG: ${{ inputs.changelog }}
           FILE: ${{ steps.firmware.outputs.file }}
           SHA256: ${{ steps.firmware.outputs.sha256 }}
+          AUTO_APPROVE: ${{ github.event_name == 'push' || inputs.auto_approve }}
+          CLI_FIRMWARE_ID: ${{ steps.cli_release.outputs.firmware_id }}
         run: |
           set -euo pipefail
-          BASE="${FOTA_API_URL%/}/api/v1"
-          UPLOAD="$(curl --fail-with-body --silent --show-error \
+          echo "::warning::The Nodefota CLI release did not complete; using the curl + jq fallback."
+          BASE="${FOTA_API_URL%/}"
+          if [[ "$BASE" != */api/v1 ]]; then
+            BASE="$BASE/api/v1"
+          fi
+
+          api_request() {
+            local response_file http_status
+            response_file="$(mktemp)"
+            if ! http_status="$(curl --silent --show-error --output "$response_file" --write-out '%{http_code}' "$@")"; then
+              echo "API request failed before an HTTP response was received." >&2
+              cat "$response_file" >&2
+              rm -f "$response_file"
+              return 1
+            fi
+            if [[ ! "$http_status" =~ ^2[0-9][0-9]$ ]]; then
+              printf 'API request failed with HTTP %s. Response body:\n' "$http_status" >&2
+              cat "$response_file" >&2
+              if [[ "$http_status" == 409 ]]; then
+                printf 'Firmware version %s already exists for model %s \u2014 bump the version or delete the existing draft/release.\n' "$VERSION" "$HARDWARE_MODEL" >&2
+              fi
+              rm -f "$response_file"
+              return 1
+            fi
+            cat "$response_file"
+            rm -f "$response_file"
+          }
+
+          if [[ -n "$CLI_FIRMWARE_ID" ]]; then
+            echo "CLI already uploaded firmware $CLI_FIRMWARE_ID; retrying sign and approval with the API."
+            api_request -X POST \
+              -H "Authorization: Bearer $FOTA_API_KEY" "$BASE/firmware/$CLI_FIRMWARE_ID/sign" >/dev/null
+            if [[ "$AUTO_APPROVE" == "true" ]]; then
+              api_request -X PATCH \
+                -H "Authorization: Bearer $FOTA_API_KEY" -H "Content-Type: application/json" \
+                --data '{"status":"APPROVED"}' "$BASE/firmware/$CLI_FIRMWARE_ID" >/dev/null
+            fi
+            exit 0
+          fi
+
+          RESPONSE="$(api_request \
+            -H "Authorization: Bearer $FOTA_API_KEY" -H "Content-Type: application/json" \
+            --data "$(jq -n --arg version "$VERSION" --arg model "$HARDWARE_MODEL" \
+              --arg channel "$CHANNEL" --arg environment "$FIRMWARE_ENVIRONMENT" \
+              --arg changelog "${CHANGELOG:-GitHub Actions release}" \
+              '{version:$version,hardware_model:$model,channel:$channel,environment:$environment,changelog:$changelog}')" \
+            "$BASE/firmware")"
+          FIRMWARE_ID="$(jq -er '.id' <<< "$RESPONSE")"
+          UPLOAD="$(api_request \
             -H "Authorization: Bearer $FOTA_API_KEY" -H "Content-Type: application/json" \
             --data "$(jq -n --arg filename "${FILE##*/}" '{filename:$filename}')" \
             "$BASE/firmware/$FIRMWARE_ID/upload-url")"
           URL="$(jq -er '.upload_url' <<< "$UPLOAD")"
-          curl --fail-with-body --silent --show-error -X PUT \
-            -H 'Content-Type: application/octet-stream' --upload-file "$FILE" "$URL"
-          curl --fail-with-body --silent --show-error -X POST \
+          api_request -X PUT \
+            -H 'Content-Type: application/octet-stream' --upload-file "$FILE" "$URL" >/dev/null
+          api_request -X POST \
             -H "Authorization: Bearer $FOTA_API_KEY" -H "Content-Type: application/json" \
             --data "$(jq -n --arg sha256 "$SHA256" '{sha256:$sha256}')" \
             "$BASE/firmware/$FIRMWARE_ID/verify-upload" >/dev/null
-          curl --fail-with-body --silent --show-error -X POST \
+          api_request -X POST \
             -H "Authorization: Bearer $FOTA_API_KEY" "$BASE/firmware/$FIRMWARE_ID/sign" >/dev/null
-      - name: Approve firmware
-        if: ${{ github.event_name == 'push' || inputs.auto_approve }}
-        env:
-          FIRMWARE_ID: ${{ steps.register.outputs.id }}
-        run: |
-          set -euo pipefail
-          BASE="${FOTA_API_URL%/}/api/v1"
-          curl --fail-with-body --silent --show-error -X PATCH \
-            -H "Authorization: Bearer $FOTA_API_KEY" -H "Content-Type: application/json" \
-            --data '{"status":"APPROVED"}' "$BASE/firmware/$FIRMWARE_ID" >/dev/null
+          if [[ "$AUTO_APPROVE" == "true" ]]; then
+            api_request -X PATCH \
+              -H "Authorization: Bearer $FOTA_API_KEY" -H "Content-Type: application/json" \
+              --data '{"status":"APPROVED"}' "$BASE/firmware/$FIRMWARE_ID" >/dev/null
+          fi
       - name: Publish GitHub release
         if: ${{ github.event_name == 'push' || inputs.create_github_release }}
         uses: softprops/action-gh-release@v2
