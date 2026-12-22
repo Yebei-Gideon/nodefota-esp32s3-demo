@@ -23,7 +23,7 @@ void setup() {
   Serial.begin(115200);
   delay(1000);
   Serial.println();
-  Serial.println("=== NodeFOTA ESP32-S3 Demo Firmware ===");
+  Serial.println("=== NODEFOTA ESP32-S3 Demo Firmware ===");
   Serial.printf("Metadata : %s\n", FW_METADATA);
   Serial.printf("Chip     : %s (rev %d)\n", ESP.getChipModel(), ESP.getChipRevision());
   Serial.printf("Flash    : %u MB\n", ESP.getFlashChipSize() / (1024 * 1024));
